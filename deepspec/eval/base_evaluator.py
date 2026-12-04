@@ -12,7 +12,11 @@ import torch
 import torch.distributed as dist
 from transformers import DynamicCache
 
-from deepspec.data.parser import encode_chat_messages
+from deepspec.data.parser import (
+    encode_chat_messages,
+    encode_litellm_eval_prompt,
+    preprocess_record,
+)
 from deepspec.utils.sampling import (
     gather_token_probs,
     logits_to_probs,
@@ -53,6 +57,110 @@ def load_and_process_dataset(
             row["turns"] = turns[:1]
             rows.append(row)
     return rows
+
+
+LITELLM_GROUPS = ("single_turn", "multi_turn", "tool_definition", "tool_trace")
+
+
+def load_litellm_eval_dataset(data_path, dataset_name, max_samples, seed):
+    group = None if dataset_name == "litellm" else dataset_name.removeprefix("litellm_")
+    if group is not None and group not in LITELLM_GROUPS:
+        raise ValueError(f"Unknown LiteLLM group: {group}")
+    rows = []
+    with Path(data_path).open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                raise ValueError(f"Invalid JSON at LiteLLM line {line_number}.") from None
+            if not isinstance(row, dict):
+                raise ValueError(f"Expected JSON object at LiteLLM line {line_number}.")
+            if group is None or row.get("group") == group:
+                rows.append((line_number, row))
+    if not rows:
+        raise ValueError(f"No rows for dataset {dataset_name}.")
+    if max_samples is not None and len(rows) > max_samples:
+        random.Random(int(seed)).shuffle(rows)
+        rows = rows[:max_samples]
+    return rows
+
+
+def encode_litellm_instance(row, line_number, tokenizer, args):
+    try:
+        input_ids = encode_litellm_eval_prompt(
+            row, tokenizer, enable_thinking=bool(args.enable_thinking)
+        )
+    except Exception as exc:
+        # Avoid copying private conversation content to evaluation logs.
+        raise ValueError(
+            f"LiteLLM line {line_number}: prompt rendering failed ({type(exc).__name__})."
+        ) from None
+    length = int(input_ids.shape[1])
+    if length == 0 or length > args.max_input_tokens:
+        raise ValueError(
+            f"LiteLLM line {line_number}: prompt tokens={length}, "
+            f"limit={args.max_input_tokens}; no silent truncation."
+        )
+    return input_ids
+
+
+def audit_litellm_prompts(args, tokenizer):
+    """CPU-only prompt audit. No conversation text is printed."""
+    errors = 0
+    for dataset_name, max_samples in args.tasks:
+        dataset = load_litellm_eval_dataset(
+            args.eval_data_path, dataset_name, max_samples, args.seed
+        )
+        passed = prefix_diffs = max_tokens = 0
+        for line_number, row in dataset:
+            try:
+                ids = encode_litellm_instance(row, line_number, tokenizer, args)
+                n = int(ids.shape[1])
+                # Compare to the existing training parser with enough room
+                # to inspect the generation prefix. Diagnostic, not a gate.
+                train_ids = preprocess_record(
+                    row, tokenizer, "gemma4", max_length=max(n + 1, args.max_input_tokens)
+                )["input_ids"]
+                prefix_match = bool(
+                    len(train_ids) >= n and torch.equal(train_ids[:n], ids[0])
+                )
+                prefix_diffs += int(not prefix_match)
+                history = row["conversations"][:-1]
+                final = row["conversations"][-1]
+                group = row.get("group")
+                group = group if group in LITELLM_GROUPS else "unknown"
+                print(
+                    f"line={line_number} group={group} history_messages={len(history)} "
+                    f"last_history_role={history[-1]['role']} "
+                    f"has_tools={bool(row.get('tools'))} "
+                    f"heldout_tool_call={bool(final.get('tool_calls'))} "
+                    f"prompt_tokens={n} training_prefix={'MATCH' if prefix_match else 'DIFF'}",
+                    flush=True,
+                )
+                max_tokens = max(max_tokens, n)
+                passed += 1
+            except Exception as exc:
+                errors += 1
+                print(f"line={line_number} AUDIT_ERROR={type(exc).__name__}", flush=True)
+        print(
+            f"AUDIT {dataset_name}: passed={passed}/{len(dataset)} "
+            f"prefix_diffs={prefix_diffs} max_prompt_tokens={max_tokens}",
+            flush=True,
+        )
+    if errors:
+        raise SystemExit(1)
+
+
+def resolve_litellm_stop_token_ids(target_model, tokenizer):
+    # Stop before the model could generate an external tool result itself.
+    stop_ids = resolve_stop_token_ids(target_model, tokenizer) or []
+    marker = "<|tool_response>"
+    marker_id = tokenizer.convert_tokens_to_ids(marker)
+    if marker_id is None or tokenizer.convert_ids_to_tokens(marker_id) != marker:
+        raise ValueError("Gemma tool-response boundary token is unavailable.")
+    return list(dict.fromkeys([*stop_ids, int(marker_id)]))
 
 
 def trim_output_ids(
@@ -517,6 +625,8 @@ class BaseEvaluator:
         max_samples: int | None,
     ) -> list[SimpleNamespace]:
         seed_all(int(self.args.seed))
+        if getattr(self.args, "eval_data_path", None) is not None:
+            return self.run_litellm_dataset(dataset_name, max_samples)
         dataset = load_and_process_dataset(dataset_name)
 
         if max_samples is not None and len(dataset) > max_samples:
@@ -545,6 +655,26 @@ class BaseEvaluator:
                 )
             )
 
+        return responses
+
+    def run_litellm_dataset(self, dataset_name, max_samples):
+        dataset = load_litellm_eval_dataset(
+            self.args.eval_data_path, dataset_name, max_samples, self.args.seed
+        )
+        stop_token_ids = resolve_litellm_stop_token_ids(self.target_model, self.tokenizer)
+        responses = []
+        for idx in range(self.global_rank, len(dataset), self.world_size):
+            seed_all(int(self.args.seed) + idx)
+            line_number, row = dataset[idx]
+            input_ids = encode_litellm_instance(
+                row, line_number, self.tokenizer, self.args
+            ).to(self.device)
+            response = self.generate_one_sample(
+                input_ids=input_ids, stop_token_ids=stop_token_ids
+            )
+            # Existing metrics need only counters; do not retain GPU output tensors.
+            response.output_ids = response.output_ids.detach().cpu()
+            responses.append(response)
         return responses
 
     def allreduce_response_metrics(

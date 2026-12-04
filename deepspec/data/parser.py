@@ -118,7 +118,7 @@ class GeneralParser:
         )
         self.is_gemma4 = chat_template == TEMPLATE_REGISTRY.get("gemma4")
 
-    def parse(self, conversation, max_length, tools=None):
+    def prepare_messages(self, conversation):
         if not conversation:
             raise ValueError("Expected a non-empty conversation.")
 
@@ -149,6 +149,10 @@ class GeneralParser:
 
             messages.append(message)
 
+        return messages
+
+    def parse(self, conversation, max_length, tools=None):
+        messages = self.prepare_messages(conversation)
         render_messages = self._prepare_render_messages(messages)
         conversation_text = render_chat_messages(
             self.tokenizer,
@@ -298,5 +302,27 @@ def preprocess_record(record, tokenizer, chat_template, max_length):
     return parser.parse(
         record["conversations"],
         max_length=max_length,
+        tools=record.get("tools"),
+    )
+
+def encode_litellm_eval_prompt(record, tokenizer, *, enable_thinking=False):
+    """Encode history only; the final logged assistant response is withheld."""
+    conversation = record.get("conversations")
+    if not isinstance(conversation, list) or len(conversation) < 2:
+        raise ValueError("Expected history and a final assistant response.")
+    if not all(isinstance(message, dict) for message in conversation):
+        raise ValueError("Expected conversation messages to be objects.")
+    if conversation[-1].get("role") != "assistant":
+        raise ValueError("Expected the held-out final message to be assistant.")
+    history = conversation[:-1]
+    if history[-1].get("role") not in ("user", "tool"):
+        raise ValueError("Expected a user or tool message immediately before the held-out response.")
+    parser = GeneralParser(tokenizer, TEMPLATE_REGISTRY.get("gemma4"))
+    messages = parser.prepare_messages(history)
+    return encode_chat_messages(
+        tokenizer,
+        parser._prepare_render_messages(messages),
+        add_generation_prompt=True,
+        enable_thinking=enable_thinking,
         tools=record.get("tools"),
     )

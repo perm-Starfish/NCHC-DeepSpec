@@ -2,7 +2,8 @@ from __future__ import annotations
 import argparse
 import json
 import torch
-from transformers import AutoConfig
+from transformers import AutoConfig, AutoTokenizer
+from deepspec.eval.base_evaluator import LITELLM_GROUPS, audit_litellm_prompts
 from deepspec.eval.dspark import Gemma4DSparkEvaluator, Qwen3DSparkEvaluator
 from deepspec.eval.eagle3 import Gemma4Eagle3Evaluator, Qwen3Eagle3Evaluator
 from deepspec.utils import CustomJSONEncoder
@@ -30,7 +31,17 @@ TASKS = [
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--target_name_or_path", type=str, required=True)
-    parser.add_argument("--draft_name_or_path",type=str,required=True)
+    parser.add_argument("--draft_name_or_path", type=str, default=None)
+    parser.add_argument("--eval-data-path", type=str, default=None)
+    parser.add_argument("--max-samples", type=int, default=None,
+                        help="Maximum LiteLLM samples per selected group (default: 32).")
+    parser.add_argument("--eval-groups", nargs="+", choices=LITELLM_GROUPS, default=None,
+                        help="Evaluate selected groups separately; omit for an overall result.")
+    parser.add_argument("--max-input-tokens", type=int, default=16384,
+                        help="Reject over-limit LiteLLM prompts; never truncate silently.")
+    parser.add_argument("--enable-thinking", action="store_true")
+    parser.add_argument("--audit-prompts", action="store_true",
+                        help="Tokenize LiteLLM prompts on CPU without loading model weights.")
     parser.add_argument("--max-new-tokens", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument(
@@ -51,6 +62,21 @@ def parse_args():
 )
     args = parser.parse_args()
     selected_tasks = args.tasks
+    if not args.audit_prompts and not args.draft_name_or_path:
+        parser.error("--draft_name_or_path is required unless --audit-prompts is used.")
+    if args.eval_data_path is not None:
+        if selected_tasks is not None:
+            parser.error("--tasks and --eval-data-path are mutually exclusive.")
+        if args.max_samples is None:
+            args.max_samples = 32
+        if args.max_samples < 1 or args.max_input_tokens < 1:
+            parser.error("LiteLLM sample and input token limits must be positive.")
+        names = ([f"litellm_{group}" for group in dict.fromkeys(args.eval_groups)]
+                 if args.eval_groups else ["litellm"])
+        args.tasks = [(name, args.max_samples) for name in names]
+        return args
+    if args.audit_prompts or args.eval_groups or args.max_samples is not None or args.enable_thinking:
+        parser.error("LiteLLM-specific arguments require --eval-data-path.")
     if selected_tasks is None:
         args.tasks = list(TASKS)
     else:
@@ -74,6 +100,10 @@ def main(local_rank: int, args):
 
 if __name__ == "__main__":
     args = parse_args()
+    if args.audit_prompts:
+        tokenizer = AutoTokenizer.from_pretrained(args.target_name_or_path)
+        audit_litellm_prompts(args, tokenizer)
+        raise SystemExit(0)
     torch.multiprocessing.spawn(
         main,
         args=(args,),
