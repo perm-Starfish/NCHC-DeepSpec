@@ -33,6 +33,8 @@ def parse_args():
     parser.add_argument("--target_name_or_path", type=str, required=True)
     parser.add_argument("--draft_name_or_path", type=str, default=None)
     parser.add_argument("--eval-data-path", type=str, default=None)
+    parser.add_argument("--eval-eligibility-manifest", type=str, default=None,
+                        help="V2 clean evaluation manifest produced by validate_gemma4_v2.py.")
     parser.add_argument("--max-samples", type=int, default=None,
                         help="Maximum LiteLLM samples per selected group (default: 32).")
     parser.add_argument("--eval-groups", nargs="+", choices=LITELLM_GROUPS, default=None,

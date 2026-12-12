@@ -290,6 +290,14 @@ def encode_chat_messages(
 
 
 def preprocess_record(record, tokenizer, chat_template, max_length):
+    from deepspec.data.gemma4_protocol import CompatibilityError, preprocess
+    version = record.get("schema_version")
+    if version not in (None, "1.0", "2.0"):
+        raise CompatibilityError("unsupported_schema_version")
+    if chat_template == "gemma4":
+        return preprocess(record, tokenizer, max_length)
+    if version == "2.0":
+        raise CompatibilityError("unsupported_v2_target_template")
     try:
         template = TEMPLATE_REGISTRY.get(chat_template)
     except KeyError as exc:
@@ -307,6 +315,11 @@ def preprocess_record(record, tokenizer, chat_template, max_length):
 
 def encode_litellm_eval_prompt(record, tokenizer, *, enable_thinking=False):
     """Encode history only; the final logged assistant response is withheld."""
+    from deepspec.data.gemma4_protocol import CompatibilityError, evaluation_prompt
+    if record.get("schema_version") == "2.0":
+        return evaluation_prompt(record, tokenizer)
+    if record.get("schema_version") not in (None, "1.0"):
+        raise CompatibilityError("unsupported_schema_version")
     conversation = record.get("conversations")
     if not isinstance(conversation, list) or len(conversation) < 2:
         raise ValueError("Expected history and a final assistant response.")

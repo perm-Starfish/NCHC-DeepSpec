@@ -145,6 +145,8 @@ def parse_args():
         help="Training JSONL path. Repeat this argument to use multiple files.",
     )
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--training-eligibility-manifest", default=None,
+                        help="Required for Gemma V2: original train-only eligibility manifest.")
     parser.add_argument("--min-loss-tokens", type=int, default=14)
     parser.add_argument("--max-shard-bytes", type=int, default=64 * 1024**3)
     parser.add_argument("--local-batch-size", type=int, default=32)
@@ -163,6 +165,7 @@ def _write_manifest(
     hidden_size: int,
     min_loss_tokens: int,
     shards,
+    training_eligibility_manifest=None,
 ):
     num_samples = sum(
         int(
@@ -172,12 +175,32 @@ def _write_manifest(
         )
         for rank in range(dist.get_world_size())
     )
+    # Source identity is content-addressed, not inferred from a directory name.
+    import hashlib
+    source_datasets = []
+    for path in train_data_paths:
+        digest = hashlib.sha256()
+        versions = set()
+        with open(path, "rb") as source:
+            for raw in source:
+                digest.update(raw)
+                if raw.strip():
+                    versions.add(json.loads(raw).get("schema_version", "1.0"))
+        source_datasets.append({"path": str(path), "sha256": digest.hexdigest(),
+                                "schema_versions": sorted(versions)})
+    from deepspec.data.gemma4_provenance import implementation_identity, file_digest
+    identity = implementation_identity(config.model.target_model_name_or_path) if config.data.chat_template == 'gemma4' else None
+    eligibility = ({'path': str(training_eligibility_manifest), 'sha256': file_digest(training_eligibility_manifest)}
+                   if training_eligibility_manifest else None)
     manifest = build_target_cache_manifest(
         num_samples=num_samples,
         shards=shards,
         target_layer_ids=target_layer_ids,
         hidden_size=hidden_size,
         extra_fields={
+            "source_datasets": source_datasets,
+            "parser_identity": identity,
+            "training_eligibility": eligibility,
             "target_model_name_or_path": str(config.model.target_model_name_or_path),
             "source_jsonl_paths": [str(path) for path in train_data_paths],
             "chat_template": str(config.data.chat_template),
@@ -239,6 +262,14 @@ def main(local_rank: int):
 
     with main_process_first():
         dataset = JsonLineDataset(data_paths=train_data_paths)
+        if config.data.chat_template == 'gemma4':
+            has_v2 = any(dataset[i].get('schema_version') == '2.0' for i in range(len(dataset)))
+            if has_v2:
+                if not cli_args.training_eligibility_manifest:
+                    raise ValueError('Gemma V2 cache preparation requires a train-only eligibility manifest')
+                from deepspec.data.gemma4_provenance import EligibleTrainingDataset
+                dataset = EligibleTrainingDataset(dataset, cli_args.training_eligibility_manifest,
+                                                  config.model.target_model_name_or_path)
 
     local_start, local_end = compute_local_sample_range(
         num_samples=len(dataset),
@@ -385,6 +416,7 @@ def main(local_rank: int):
             hidden_size=target_hidden_size,
             min_loss_tokens=min_loss_tokens,
             shards=shards,
+            training_eligibility_manifest=cli_args.training_eligibility_manifest,
         )
         cleanup_target_cache_tmp_dir(output_dir)
         print_on_global_main(

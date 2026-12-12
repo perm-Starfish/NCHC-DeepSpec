@@ -80,7 +80,11 @@ def _build_next_token_position_mask(
     attention_mask: torch.Tensor,
 ) -> torch.Tensor:
     # Last valid tokens have no next-token target inside the cached sequence.
-    position_mask = loss_mask.to(torch.float32).clone()
+    # Loss masks describe token ownership, while position i predicts token i+1.
+    # In particular, an assistant-ending position must not supervise the next
+    # user/tool token. Subsequent TTT steps shift this target-aligned mask again.
+    position_mask = _shift_with_zero_padding(loss_mask.to(torch.float32), left=False)
+    position_mask *= _shift_with_zero_padding(attention_mask.to(torch.float32), left=False)
     seq_lengths = attention_mask.to(torch.long).sum(dim=-1)
     batch_indices = torch.arange(position_mask.shape[0], device=position_mask.device)
     last_token_indices = (seq_lengths - 1).clamp_min(0)
@@ -413,6 +417,12 @@ def compute_eagle3_loss(
         loss_mask=batch["loss_mask"],
         attention_mask=attention_mask,
     )
+    # Teacher probabilities below start at logits[:, 1:], whose first label is
+    # token 2 (logits at position 1 predict token 2). Shift their ownership mask
+    # by that same amount; later TTT steps advance both tensors together.
+    shifted_position_mask = _shift_with_zero_padding(
+        shifted_position_mask.squeeze(-1), left=False,
+    ).unsqueeze(-1)
     past_key_values = DynamicCache()
     total_loss = hidden_states.new_zeros((), dtype=torch.float32)
     with torch.no_grad():

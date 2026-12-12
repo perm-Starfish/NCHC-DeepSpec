@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from deepspec.data.parser import preprocess_record
+from deepspec.data.gemma4_protocol import PARSER_VERSION
 
 
 TARGET_CACHE_VERSION = 2
@@ -130,6 +131,11 @@ def load_target_cache_manifest(cache_dir: str):
 
 
 def validate_target_cache_manifest(*, cache_dir: str, manifest):
+    if manifest.get("chat_template") == "gemma4":
+        if manifest.get("parser_version") != PARSER_VERSION or not manifest.get("source_datasets"):
+            raise ValueError("Gemma cache parser/dataset provenance missing or stale; regenerate explicitly.")
+        from deepspec.data.gemma4_provenance import verify_cache_provenance
+        verify_cache_provenance(manifest)
     required_fields = {
         "version",
         "num_samples",
@@ -202,6 +208,8 @@ def validate_target_cache_manifest(*, cache_dir: str, manifest):
 
 def validate_train_cache(*, train_dataset, draft_model, target_model_name_or_path):
     manifest = train_dataset.manifest
+    if 'gemma4' in type(draft_model).__name__.lower() and manifest.get('chat_template') != 'gemma4':
+        raise ValueError('Gemma cache lacks required parser provenance')
     expected_layer_ids = [int(layer_id) for layer_id in draft_model.target_layer_ids]
     assert [int(layer_id) for layer_id in manifest["target_layer_ids"]] == expected_layer_ids, (
         "Target cache target_layer_ids do not match draft model configuration: "
@@ -587,6 +595,7 @@ def build_target_cache_manifest(
 ):
     manifest = {
         "version": TARGET_CACHE_VERSION,
+        "parser_version": PARSER_VERSION,
         "num_samples": int(num_samples),
         "num_shards": len(shards),
         "target_layer_ids": [int(layer_id) for layer_id in target_layer_ids],

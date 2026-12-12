@@ -62,7 +62,12 @@ def load_and_process_dataset(
 LITELLM_GROUPS = ("single_turn", "multi_turn", "tool_definition", "tool_trace")
 
 
-def load_litellm_eval_dataset(data_path, dataset_name, max_samples, seed):
+def load_litellm_eval_dataset(data_path, dataset_name, max_samples, seed, eligibility_manifest=None):
+    eligible = None
+    if eligibility_manifest:
+        with Path(eligibility_manifest).open() as handle:
+            entries = [json.loads(line) for line in handle if line.strip()]
+            eligible = {entry["source_row"]: entry for entry in entries}
     group = None if dataset_name == "litellm" else dataset_name.removeprefix("litellm_")
     if group is not None and group not in LITELLM_GROUPS:
         raise ValueError(f"Unknown LiteLLM group: {group}")
@@ -77,6 +82,12 @@ def load_litellm_eval_dataset(data_path, dataset_name, max_samples, seed):
                 raise ValueError(f"Invalid JSON at LiteLLM line {line_number}.") from None
             if not isinstance(row, dict):
                 raise ValueError(f"Expected JSON object at LiteLLM line {line_number}.")
+            if row.get("schema_version") == "2.0":
+                if eligible is None:
+                    raise ValueError("V2 evaluation requires --eval-eligibility-manifest from structural validation.")
+                if row.get("source_row") not in eligible:
+                    continue
+                row["_v2_expected_hashes"] = eligible[row["source_row"]]
             if group is None or row.get("group") == group:
                 rows.append((line_number, row))
     if not rows:
@@ -89,9 +100,23 @@ def load_litellm_eval_dataset(data_path, dataset_name, max_samples, seed):
 
 def encode_litellm_instance(row, line_number, tokenizer, args):
     try:
-        input_ids = encode_litellm_eval_prompt(
-            row, tokenizer, enable_thinking=bool(args.enable_thinking)
-        )
+        if row.get("schema_version") == "2.0":
+            import hashlib
+            import struct
+            from deepspec.data.gemma4_protocol import render_record, CompatibilityError
+            result = render_record(row, tokenizer)
+            if result["evaluation_reason"]:
+                raise CompatibilityError(result["evaluation_reason"])
+            expected = row.get("_v2_expected_hashes", {})
+            for key, ids in (("full_hash", result["input_ids"]), ("prompt_hash", result["prompt_ids"])):
+                digest = hashlib.sha256(struct.pack("<" + "I" * len(ids), *ids)).hexdigest()
+                if expected.get(key) != digest:
+                    raise CompatibilityError("stale_evaluation_manifest")
+            input_ids = torch.tensor([result["prompt_ids"]], dtype=torch.long)
+        else:
+            input_ids = encode_litellm_eval_prompt(
+                row, tokenizer, enable_thinking=bool(args.enable_thinking)
+            )
     except Exception as exc:
         # Avoid copying private conversation content to evaluation logs.
         raise ValueError(
@@ -111,7 +136,8 @@ def audit_litellm_prompts(args, tokenizer):
     errors = 0
     for dataset_name, max_samples in args.tasks:
         dataset = load_litellm_eval_dataset(
-            args.eval_data_path, dataset_name, max_samples, args.seed
+            args.eval_data_path, dataset_name, max_samples, args.seed,
+            getattr(args, "eval_eligibility_manifest", None),
         )
         passed = prefix_diffs = max_tokens = 0
         for line_number, row in dataset:
@@ -659,7 +685,8 @@ class BaseEvaluator:
 
     def run_litellm_dataset(self, dataset_name, max_samples):
         dataset = load_litellm_eval_dataset(
-            self.args.eval_data_path, dataset_name, max_samples, self.args.seed
+            self.args.eval_data_path, dataset_name, max_samples, self.args.seed,
+            getattr(self.args, "eval_eligibility_manifest", None),
         )
         stop_token_ids = resolve_litellm_stop_token_ids(self.target_model, self.tokenizer)
         responses = []
