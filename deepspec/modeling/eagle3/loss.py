@@ -121,32 +121,35 @@ def _log_eagle3_step_metrics(
         draft_logits.argmax(dim=-1) == target_probs.argmax(dim=-1)
     ) & valid_mask
 
-    draft_probs = torch.softmax(
-        draft_logits,
-        dim=-1,
-        dtype=torch.float32,
-    )
-
-    vocab_size = draft_probs.shape[-1]
+    vocab_size = draft_logits.shape[-1]
     vocab_chunk_size = 4096
-
     l1_distance = torch.zeros(
-        draft_probs.shape[:-1],
+        draft_logits.shape[:-1],
         dtype=torch.float32,
-        device=draft_probs.device,
+        device=draft_logits.device,
     )
-
-    for vocab_start in range(0, vocab_size, vocab_chunk_size):
-        vocab_end = min(vocab_start + vocab_chunk_size, vocab_size)
-
-        l1_distance.add_(
-            (
-                draft_probs[..., vocab_start:vocab_end]
-                - target_probs[..., vocab_start:vocab_end]
+    # Each row's softmax still normalizes over the ENTIRE vocabulary. Only
+    # independent sequence rows are chunked, bounding the FP32 temporary to
+    # 128 * vocab_size elements regardless of batch/sequence length. Preserve
+    # the original 4096-wide vocabulary reduction order for the L1 metric.
+    # This function was already no_grad; do not alter training logits in-place.
+    for batch_idx in range(draft_logits.shape[0]):
+        for start in range(0, draft_logits.shape[1], 128):
+            end = min(start + 128, draft_logits.shape[1])
+            draft_probs = torch.softmax(
+                draft_logits[batch_idx, start:end].detach(),
+                dim=-1,
+                dtype=torch.float32,
             )
-            .abs()
-            .sum(dim=-1)
-        )
+            chunk_distance = l1_distance[batch_idx, start:end]
+            for vocab_start in range(0, vocab_size, vocab_chunk_size):
+                vocab_end = min(vocab_start + vocab_chunk_size, vocab_size)
+                chunk_distance.add_(
+                    (draft_probs[:, vocab_start:vocab_end]
+                     - target_probs[batch_idx, start:end, vocab_start:vocab_end])
+                    .abs().sum(dim=-1)
+                )
+            del draft_probs
 
     accept_rate_mask = 1.0 - 0.5 * l1_distance
     accept_rate_mask.clamp_(0.0, 1.0)
